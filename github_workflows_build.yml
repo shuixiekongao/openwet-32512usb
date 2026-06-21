@@ -1,0 +1,106 @@
+# 自动构建 OpenWrt 25.12 ImageBuilder 镜像（ramips/mt7621 / Phicomm K2P）
+# 触发：push 到 main 或 手动 workflow_dispatch
+name: Build OpenWrt Image (K2P)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      image_builder_url:
+        description: 'ImageBuilder tar.xz URL (optional override)'
+        required: false
+        default: 'https://downloads.openwrt.org/releases/25.12.0/targets/ramips/mt7621/openwrt-imagebuilder-25.12.0-ramips-mt7621.Linux-x86_64.tar.xz'
+      profile:
+        description: 'ImageBuilder profile name'
+        required: false
+        default: 'phicomm_k2p'
+      packages:
+        description: 'Space-separated package list'
+        required: false
+        default: 'kmod-usb-storage kmod-usb-core kmod-fs-ext4 block-mount e2fsprogs fdisk dropbear'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Install system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xz-utils curl
+
+      - name: Download ImageBuilder
+        env:
+          IMG_URL: ${{ github.event.inputs.image_builder_url || github.workflow_dispatch.inputs.image_builder_url || 'https://downloads.openwrt.org/releases/25.12.0/targets/ramips/mt7621/openwrt-imagebuilder-25.12.0-ramips-mt7621.Linux-x86_64.tar.xz' }}
+        run: |
+          echo "Downloading ImageBuilder from: $IMG_URL"
+          # normalize filename to expected name by build script
+          IMG_NAME="openwrt-25.12-ramips-mt7621-ImageBuilder.Linux-x86_64.tar.xz"
+          curl -L -o "$IMG_NAME" "$IMG_URL"
+          ls -lh "$IMG_NAME"
+
+      - name: Show available profile candidates
+        run: |
+          tar -xJf openwrt-25.12-ramips-mt7621-ImageBuilder.Linux-x86_64.tar.xz -C /tmp/imagebuilder --strip-components=1
+          cd /tmp/imagebuilder
+          echo "=== Available Profiles ==="
+          make info | sed -n '/Available Profiles:/,/^$/p' || true
+
+      - name: Run build script
+        env:
+          IMG_TARBALL: ./openwrt-25.12-ramips-mt7621-ImageBuilder.Linux-x86_64.tar.xz
+          PROFILE: ${{ github.event.inputs.profile || github.workflow_dispatch.inputs.profile || 'phicomm_k2p' }}
+          PACKAGES: ${{ github.event.inputs.packages || github.workflow_dispatch.inputs.packages || 'kmod-usb-storage kmod-usb-core kmod-fs-ext4 block-mount e2fsprogs fdisk dropbear' }}
+        run: |
+          chmod +x ./build-imagebuilder-minimal.sh
+          ./build-imagebuilder-minimal.sh
+
+      - name: Collect artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-images-ramips-mt7621
+          path: |
+            imagebuilder/bin/targets/ramips/mt7621/*
+
+      - name: Check factory size (fail if >32MB)
+        if: always()
+        run: |
+          BIN_DIR=imagebuilder/bin/targets/ramips/mt7621
+          FACTORY=$(ls $BIN_DIR/*factory*.bin 2>/dev/null || true)
+          if [ -n "$FACTORY" ]; then
+            SIZE=$(stat -c%s "$FACTORY")
+            echo "Factory: $FACTORY size=$SIZE bytes"
+            MAX=33554432
+            if [ "$SIZE" -gt "$MAX" ]; then
+              echo "::error file=build.log::Factory image larger than 32MB ($SIZE bytes). Consider reducing packages."
+              exit 1
+            fi
+          else
+            echo "No factory image found (target may not produce factory)."
+          fi
+
+      - name: Create GitHub release and upload artifacts (optional)
+        if: success()
+        uses: softprops/action-gh-release@v1
+        with:
+          tag_name: build-${{ github.run_id }}
+          name: OpenWrt-k2p-build-${{ github.run_id }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload release assets (if release created)
+        if: success()
+        uses: softprops/action-upload-release-asset@v1
+        with:
+          upload_url: ${{ steps.create_release.outputs.upload_url || '' }}
+          asset_path: imagebuilder/bin/targets/ramips/mt7621
+          asset_name: images
+          asset_content_type: application/octet-stream
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
